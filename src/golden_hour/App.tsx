@@ -1,6 +1,7 @@
 import React from "react";
 import SunCalc from "suncalc";
 import { List, RowComponentProps } from "react-window";
+import Fuse from "fuse.js";
 
 // --- Types ---
 interface City {
@@ -13,6 +14,13 @@ interface CityInfo {
   tz: string;
   city: City;
 }
+
+type ExtendedSunTimes = SunCalc.GetTimesResult & {
+  goldenHourMorningStart?: Date | null;
+  goldenHourMorningEnd?: Date | null;
+  goldenHourEveningStart?: Date | null;
+  goldenHourEveningEnd?: Date | null;
+};
 
 // Use SunCalc.GetTimesResult for sunTimes type
 
@@ -89,15 +97,128 @@ const SearchableSelect: React.FC<
   const wrapperRef = React.useRef<HTMLDivElement>(null);
   const debouncedSearchTerm = useDebounce(searchTerm, 200);
 
+  // Helper function to parse timezone fields consistently
+  const parseTimezoneFields = (tz: string, toLowerCase: boolean = false) => {
+    const parts = tz.split("/");
+    const region = parts[0] || "";
+    const location = parts.slice(1).join("/");
+    const regionParsed = region.replace(/_/g, " ");
+    const locationParsed = location.replace(/_/g, " ");
+    const timezoneParsed = tz.replace(/_/g, " ");
+
+    return toLowerCase
+      ? {
+          region: regionParsed.toLowerCase(),
+          location: locationParsed.toLowerCase(),
+          timezone: timezoneParsed.toLowerCase(),
+        }
+      : {
+          region: regionParsed,
+          location: locationParsed,
+          timezone: timezoneParsed,
+        };
+  };
+
+  // Configure Fuse.js for sophisticated fuzzy search
+  const fuse = React.useMemo(() => {
+    // Prepare data with searchable fields
+    const searchableData = options.map((item) => ({
+      ...item,
+      cityName: item.city.name,
+      ...parseTimezoneFields(item.tz),
+    }));
+
+    return new Fuse(searchableData, {
+      keys: [
+        {
+          name: "cityName",
+          weight: 0.7,
+        },
+        {
+          name: "region",
+          weight: 0.5,
+        },
+        {
+          name: "location",
+          weight: 0.6,
+        },
+        {
+          name: "timezone",
+          weight: 0.4,
+        },
+      ],
+      threshold: 0.4, // Lower = more strict, higher = more fuzzy
+      includeScore: true,
+      shouldSort: true,
+      findAllMatches: false,
+      minMatchCharLength: 1,
+      location: 0,
+      distance: 100,
+    });
+  }, [options]);
+
   const filteredOptions = React.useMemo(() => {
-    if (!debouncedSearchTerm) return options;
-    const lowerCaseSearch = debouncedSearchTerm.toLowerCase();
-    return options.filter(
-      (cityInfo) =>
-        cityInfo.city.name.toLowerCase().includes(lowerCaseSearch) ||
-        cityInfo.tz.toLowerCase().replace(/_/g, " ").includes(lowerCaseSearch)
-    );
-  }, [options, debouncedSearchTerm]);
+    const trimmed = debouncedSearchTerm.trim();
+    if (!trimmed) return options;
+
+    const searchTerms = trimmed.toLowerCase().split(/\s+/);
+
+    if (searchTerms.length === 1) {
+      // Single term - use fuse.js
+      const results = fuse.search(debouncedSearchTerm);
+      return results.slice(0, 100).map((result) => result.item);
+    }
+
+    // Multi-term search - each term must match something
+    const candidates = options.map((item) => ({
+      item,
+      cityName: item.city.name.toLowerCase(),
+      ...parseTimezoneFields(item.tz, true),
+    }));
+
+    const matchingItems = candidates.filter((candidate) => {
+      // Every search term must match at least one field
+      return searchTerms.every((term) => {
+        return (
+          candidate.cityName.includes(term) ||
+          candidate.region.includes(term) ||
+          candidate.location.includes(term) ||
+          candidate.timezone.includes(term)
+        );
+      });
+    });
+
+    // Score and sort results
+    const scoredResults = matchingItems.map((candidate) => {
+      let score = 0;
+
+      searchTerms.forEach((term) => {
+        // Score each term by match quality:
+        // - Exact city name match: 100 (highest priority)
+        // - City name starts with term: 50
+        // - City name contains term: 25
+        // - Location match: 20
+        // - Region match: 15
+        // - Timezone match: 10 (lowest priority)
+        if (candidate.cityName === term) score += 100;
+        else if (candidate.cityName.startsWith(term)) score += 50;
+        else if (candidate.cityName.includes(term)) score += 25;
+        else if (candidate.location.includes(term)) score += 20;
+        else if (candidate.region.includes(term)) score += 15;
+        else if (candidate.timezone.includes(term)) score += 10;
+      });
+
+      return { item: candidate.item, score };
+    });
+
+    return scoredResults
+      .sort((a, b) => {
+        if (a.score !== b.score) return b.score - a.score;
+        return a.item.city.name.localeCompare(b.item.city.name);
+      })
+      .slice(0, 100)
+      .map((result) => result.item);
+  }, [options, debouncedSearchTerm, fuse]);
 
   React.useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -122,6 +243,7 @@ const SearchableSelect: React.FC<
 
   const Row = ({ index, style }: RowComponentProps) => {
     const { tz, city } = filteredOptions[index];
+
     return (
       <div
         style={style}
@@ -131,7 +253,7 @@ const SearchableSelect: React.FC<
           setIsOpen(false);
         }}
       >
-        <div>
+        <div className="flex-1">
           <p className="font-bold text-white">{city.name}</p>
           <p className="text-sm text-slate-400">{tz.replace(/_/g, " ")}</p>
         </div>
@@ -207,6 +329,7 @@ interface ResultCardProps {
   time: string;
   icon: string;
   period: string;
+  countdown?: string;
   className?: string;
   style?: React.CSSProperties;
 }
@@ -215,6 +338,7 @@ const ResultCard: React.FC<ResultCardProps> = ({
   time,
   icon,
   period,
+  countdown,
   className,
   style,
 }) => (
@@ -225,6 +349,7 @@ const ResultCard: React.FC<ResultCardProps> = ({
     <div className="text-4xl mb-2">{icon}</div>
     <h3 className="text-lg font-bold text-slate-300">{title}</h3>
     <p className="text-2xl font-mono font-bold">{time}</p>
+    {countdown && <p className="text-xs text-slate-500 mt-1">{countdown}</p>}
     <p className="text-sm text-slate-400">{period}</p>
   </div>
 );
@@ -318,6 +443,226 @@ const DaylightVisual: React.FC<{
   );
 };
 
+// --- Helper Functions ---
+
+const calculateCountdown = (targetTime: Date | null | undefined): string => {
+  if (!targetTime) return "";
+
+  const now = new Date();
+  const timeDiff = targetTime.getTime() - now.getTime();
+
+  if (timeDiff <= 0) {
+    // Time has passed, check if it's from today
+    const targetDate = new Date(targetTime);
+    const today = new Date();
+
+    // Check if target time is from today (same year, month, and day)
+    const isToday =
+      targetDate.getFullYear() === today.getFullYear() &&
+      targetDate.getMonth() === today.getMonth() &&
+      targetDate.getDate() === today.getDate();
+
+    if (!isToday) {
+      // Don't show "hours ago" for previous days
+      return "";
+    }
+
+    // Show how long ago (only for today)
+    const timeSince = Math.abs(timeDiff);
+    const hours = Math.floor(timeSince / (1000 * 60 * 60));
+    const minutes = Math.floor((timeSince % (1000 * 60 * 60)) / (1000 * 60));
+
+    if (hours > 0) {
+      return `(${hours}:${minutes.toString().padStart(2, "0")} hours ago)`;
+    } else {
+      return `(${minutes} minutes ago)`;
+    }
+  }
+
+  // Time is in the future, show countdown
+  const hours = Math.floor(timeDiff / (1000 * 60 * 60));
+  const minutes = Math.floor((timeDiff % (1000 * 60 * 60)) / (1000 * 60));
+
+  if (hours > 0) {
+    return `(in ${hours}:${minutes.toString().padStart(2, "0")} hours)`;
+  } else {
+    return `(in ${minutes} minutes)`;
+  }
+};
+
+const getCurrentGoldenHour = (
+  sunTimes: ExtendedSunTimes
+): {
+  isActive: boolean;
+  type: "morning" | "evening" | null;
+  start: Date | null;
+  end: Date | null;
+} => {
+  const now = new Date();
+  const today = new Date();
+
+  // Check if we're viewing today
+  const viewingToday =
+    sunTimes.sunrise &&
+    sunTimes.sunrise.getFullYear() === today.getFullYear() &&
+    sunTimes.sunrise.getMonth() === today.getMonth() &&
+    sunTimes.sunrise.getDate() === today.getDate();
+
+  if (!viewingToday) {
+    return { isActive: false, type: null, start: null, end: null };
+  }
+
+  // Check morning golden hour
+  if (sunTimes.goldenHourMorningStart && sunTimes.goldenHourMorningEnd) {
+    if (
+      now >= sunTimes.goldenHourMorningStart &&
+      now <= sunTimes.goldenHourMorningEnd
+    ) {
+      return {
+        isActive: true,
+        type: "morning",
+        start: sunTimes.goldenHourMorningStart,
+        end: sunTimes.goldenHourMorningEnd,
+      };
+    }
+  }
+
+  // Check evening golden hour
+  if (sunTimes.goldenHourEveningStart && sunTimes.goldenHourEveningEnd) {
+    if (
+      now >= sunTimes.goldenHourEveningStart &&
+      now <= sunTimes.goldenHourEveningEnd
+    ) {
+      return {
+        isActive: true,
+        type: "evening",
+        start: sunTimes.goldenHourEveningStart,
+        end: sunTimes.goldenHourEveningEnd,
+      };
+    }
+  }
+
+  return { isActive: false, type: null, start: null, end: null };
+};
+
+const GoldenHourBanner: React.FC<{
+  sunTimes: ExtendedSunTimes;
+  showTest?: boolean;
+}> = ({ sunTimes, showTest = false }) => {
+  const currentGoldenHour = getCurrentGoldenHour(sunTimes);
+
+  // Show test banner or actual active golden hour
+  if (!currentGoldenHour.isActive && !showTest) return null;
+
+  // Use test data if showing test banner
+  const bannerData = showTest
+    ? {
+        type: "morning" as const,
+        start: new Date(new Date().setHours(7, 30, 0, 0)),
+        end: new Date(new Date().setHours(8, 30, 0, 0)),
+      }
+    : {
+        type: currentGoldenHour.type!,
+        start: currentGoldenHour.start!,
+        end: currentGoldenHour.end!,
+      };
+
+  const formatTime = (d: Date) =>
+    d.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+
+  // Calculate remaining time
+  const calculateRemainingTime = (endTime: Date) => {
+    const now = new Date();
+    const timeDiff = endTime.getTime() - now.getTime();
+
+    if (timeDiff <= 0) return "0 minutes left";
+
+    const hours = Math.floor(timeDiff / (1000 * 60 * 60));
+    const minutes = Math.floor((timeDiff % (1000 * 60 * 60)) / (1000 * 60));
+
+    if (hours > 0) {
+      return `${hours}:${minutes.toString().padStart(2, "0")} hours left`;
+    } else {
+      return `${minutes} minutes left`;
+    }
+  };
+
+  const remainingTime = showTest
+    ? "35 minutes left" // Test mode shows fixed time
+    : calculateRemainingTime(bannerData.end);
+
+  return (
+    <div className="mb-6 p-4 bg-gradient-to-r from-yellow-500/20 to-orange-500/20 border border-yellow-500/30 rounded-xl fade-in">
+      <div className="flex items-center justify-center gap-3">
+        <span className="text-2xl">
+          {bannerData.type === "morning" ? "🌅" : "🌇"}
+        </span>
+        <div className="text-center">
+          <p className="text-yellow-400 font-bold text-lg">
+            {bannerData.type === "morning" ? "Morning" : "Evening"} Golden Hour
+            is Active! {showTest && "(Test Mode)"}
+          </p>
+          <p className="text-slate-300 text-sm">
+            Started at {formatTime(bannerData.start)} • Ends at{" "}
+            {formatTime(bannerData.end)}
+          </p>
+          <p className="text-yellow-300 font-semibold text-sm mt-1">
+            ({remainingTime})
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- Helper Functions for LocalStorage ---
+
+const STORAGE_KEY = "golden-hour-last-city";
+const MODE_STORAGE_KEY = "golden-hour-mode";
+
+const saveLastCity = (cityInfo: CityInfo) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cityInfo));
+  } catch (error) {
+    console.warn("Failed to save city to localStorage:", error);
+  }
+};
+
+const getLastCity = (): CityInfo | null => {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    return saved ? JSON.parse(saved) : null;
+  } catch (error) {
+    console.warn("Failed to load city from localStorage:", error);
+    return null;
+  }
+};
+
+const saveLastMode = (mode: "plusminus6" | "suncalc") => {
+  try {
+    localStorage.setItem(MODE_STORAGE_KEY, mode);
+  } catch (error) {
+    console.warn("Failed to save mode to localStorage:", error);
+  }
+};
+
+const getLastMode = (): "plusminus6" | "suncalc" => {
+  try {
+    const saved = localStorage.getItem(MODE_STORAGE_KEY) as
+      | "plusminus6"
+      | "suncalc"
+      | null;
+    return saved || "plusminus6"; // Default to plusminus6 if not found
+  } catch (error) {
+    console.warn("Failed to load mode from localStorage:", error);
+    return "plusminus6";
+  }
+};
+
 // --- Main App Component ---
 
 const App: React.FC = () => {
@@ -326,17 +671,195 @@ const App: React.FC = () => {
     React.useState<CityInfo | null>(null);
   const [date, setDate] = React.useState<Date>(new Date());
   const [mode, setMode] = React.useState<"plusminus6" | "suncalc">(
-    "plusminus6"
+    getLastMode()
   );
-  type ExtendedSunTimes = SunCalc.GetTimesResult & {
-    goldenHourMorningStart?: Date | null;
-    goldenHourMorningEnd?: Date | null;
-    goldenHourEveningStart?: Date | null;
-    goldenHourEveningEnd?: Date | null;
-  };
   const [sunTimes, setSunTimes] = React.useState<ExtendedSunTimes | null>(null);
   const [isLoading, setIsLoading] = React.useState<boolean>(true);
   const [error, setError] = React.useState<string | null>(null);
+  const [currentTime, setCurrentTime] = React.useState(new Date());
+  const [showTestBanner, setShowTestBanner] = React.useState(false);
+
+  const isDevMode =
+    new URLSearchParams(window.location.search).get("dev") === "1" ||
+    window.location.hostname === "localhost";
+
+  // Parse URL parameters for initial state
+  const parseUrlParameters = React.useCallback(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+
+    // Parse date parameter (supports YYYY-MM-DD, "today", "today+n", or "today-n")
+    const parseDate = (dateParam: string | null): Date => {
+      if (!dateParam) return new Date();
+
+      if (dateParam === "today") {
+        return new Date();
+      }
+
+      // Handle relative dates like "today+1", "today-1", etc.
+      // Note: URLSearchParams converts '+' to space, so we need to handle both formats
+      if (dateParam.startsWith("today")) {
+        const today = new Date();
+        // Handle "today+1", "today-1" formats (note: '+' is decoded to space by URLSearchParams)
+        const match = dateParam.match(/^today([\s+-]?)(\d+)$/);
+        if (match) {
+          const sign = match[1];
+          const number = parseInt(match[2], 10);
+          // If there's a space or no sign, treat as positive (since + becomes space in URL)
+          // If there's a minus sign, treat as negative
+          const offset = sign === "-" ? -number : number;
+          const resultDate = new Date(today);
+          resultDate.setDate(today.getDate() + offset);
+          return resultDate;
+        }
+        return today; // Just "today" or invalid format
+      }
+
+      // Handle absolute dates in YYYY-MM-DD format
+      const absoluteDate = new Date(dateParam);
+      if (!isNaN(absoluteDate.getTime())) {
+        return absoluteDate;
+      }
+
+      // Fallback to today if parsing fails
+      return new Date();
+    };
+
+    return {
+      place: urlParams.get("place"), // Format: "CityName,Timezone" or just "CityName"
+      date: parseDate(urlParams.get("date")),
+    };
+  }, []);
+
+  // Update URL parameters when location or date changes
+  const updateUrlParameters = React.useCallback(
+    (newLocation?: CityInfo | null, newDate?: Date) => {
+      const url = new URL(window.location.href);
+      const params = new URLSearchParams(url.search);
+
+      // Update place parameter with city name and timezone to handle duplicates
+      if (newLocation) {
+        // Use format: "CityName,Timezone" for uniqueness
+        params.set("place", `${newLocation.city.name},${newLocation.tz}`);
+      } else if (newLocation === null) {
+        params.delete("place");
+      }
+
+      // Update date parameter (use absolute format or "today")
+      if (newDate) {
+        const today = new Date();
+        const targetDate = new Date(newDate);
+
+        // Check if it's today
+        const isToday =
+          targetDate.getFullYear() === today.getFullYear() &&
+          targetDate.getMonth() === today.getMonth() &&
+          targetDate.getDate() === today.getDate();
+
+        if (isToday) {
+          params.set("date", "today");
+        } else {
+          // Use YYYY-MM-DD format for absolute dates
+          const year = targetDate.getFullYear();
+          const month = String(targetDate.getMonth() + 1).padStart(2, "0");
+          const day = String(targetDate.getDate()).padStart(2, "0");
+          params.set("date", `${year}-${month}-${day}`);
+        }
+      }
+
+      // Update URL without page reload
+      const newUrl = `${url.pathname}${
+        params.toString() ? "?" + params.toString() : ""
+      }`;
+      window.history.replaceState({}, "", newUrl);
+    },
+    []
+  );
+
+  // Keep today's date string updated at midnight
+  const [todayDateString, setTodayDateString] = React.useState(() =>
+    new Date().toDateString()
+  );
+  React.useEffect(() => {
+    // Calculate milliseconds until next midnight
+    const now = new Date();
+    const nextMidnight = new Date(now);
+    nextMidnight.setHours(24, 0, 0, 0);
+    const msUntilMidnight = nextMidnight.getTime() - now.getTime();
+    const timeout = setTimeout(() => {
+      setTodayDateString(new Date().toDateString());
+    }, msUntilMidnight);
+    return () => clearTimeout(timeout);
+  }, [todayDateString]);
+
+  // Update current time every minute for countdown
+  React.useEffect(() => {
+    const interval = setInterval(() => {
+      setCurrentTime(new Date());
+    }, 60000); // Update every minute
+
+    return () => clearInterval(interval);
+  }, []);
+
+  // Update favicon based on next golden hour
+  React.useEffect(() => {
+    const updateFavicon = (icon: string) => {
+      const existingLink = document.querySelector(
+        'link[rel="icon"]'
+      ) as HTMLLinkElement;
+      const svgUrl = `data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>${encodeURIComponent(
+        icon
+      )}</text></svg>`;
+
+      if (existingLink) {
+        existingLink.href = svgUrl;
+      } else {
+        const link = document.createElement("link");
+        link.rel = "icon";
+        link.href = svgUrl;
+        document.head.appendChild(link);
+      }
+    };
+
+    if (sunTimes && selectedLocation) {
+      const now = new Date();
+      const today = new Date();
+
+      // Only update favicon when viewing today's date
+      const viewingToday =
+        date.getFullYear() === today.getFullYear() &&
+        date.getMonth() === today.getMonth() &&
+        date.getDate() === today.getDate();
+
+      if (viewingToday) {
+        // Check which golden hour is next
+        const morningStart = sunTimes.goldenHourMorningStart;
+        const eveningStart = sunTimes.goldenHourEveningStart;
+
+        let nextIcon = "🌅"; // Default to sunrise
+
+        if (morningStart && eveningStart) {
+          if (now < morningStart) {
+            // Before morning golden hour - show sunrise
+            nextIcon = "🌅";
+          } else if (now < eveningStart) {
+            // Between morning and evening - show sunset
+            nextIcon = "🌇";
+          } else {
+            // After evening golden hour - show sunrise for tomorrow
+            nextIcon = "🌅";
+          }
+        }
+
+        updateFavicon(nextIcon);
+      } else {
+        // Not viewing today, default to sunrise
+        updateFavicon("🌅");
+      }
+    } else {
+      // No location selected, default to sunrise
+      updateFavicon("🌅");
+    }
+  }, [sunTimes, selectedLocation, date, currentTime]); // Update when any of these change
 
   // Fetch and process city data on initial load
   React.useEffect(() => {
@@ -354,6 +877,61 @@ const App: React.FC = () => {
               : []
         );
         setCities(allCities);
+
+        // Parse URL parameters for initial state
+        const urlParams = parseUrlParameters();
+
+        // Set initial date from URL params
+        if (urlParams.date) {
+          setDate(urlParams.date);
+        }
+
+        // Try to find city from URL params first, then fallback to saved city
+        let initialCity: CityInfo | null = null;
+
+        if (urlParams.place) {
+          // Check if place parameter includes timezone (format: "CityName,Timezone")
+          if (urlParams.place.includes(",")) {
+            const [cityName, timezone] = urlParams.place.split(",", 2);
+            // Exact match by city name and timezone
+            initialCity =
+              allCities.find(
+                (cityInfo) =>
+                  cityInfo.city.name === cityName && cityInfo.tz === timezone
+              ) || null;
+          } else {
+            // Fallback: search by city name only (first match)
+            const searchTerm = urlParams.place.toLowerCase();
+            initialCity =
+              allCities.find(
+                (cityInfo) => cityInfo.city.name.toLowerCase() === searchTerm
+              ) || null;
+          }
+        }
+
+        // If no URL city found, try to restore last saved city
+        if (!initialCity) {
+          const lastCity = getLastCity();
+          if (lastCity) {
+            // Find the city in the loaded cities to ensure it still exists
+            const cachedCity =
+              allCities.find(
+                (cityInfo) =>
+                  cityInfo.city.name === lastCity.city.name &&
+                  cityInfo.tz === lastCity.tz
+              ) || null;
+
+            if (cachedCity) {
+              setSelectedLocation(cachedCity);
+              // Update URL since this came from cache, not URL parameters
+              updateUrlParameters(cachedCity, urlParams.date || new Date());
+            }
+          }
+        } else {
+          // City came from URL parameters, just set it without updating URL
+          setSelectedLocation(initialCity);
+        }
+
         setIsLoading(false);
       })
       .catch((err) => {
@@ -486,12 +1064,34 @@ const App: React.FC = () => {
 
   const handleLocationSelect = (location: CityInfo) => {
     setSelectedLocation(location);
+    saveLastCity(location);
+    updateUrlParameters(location, date);
+  };
+
+  const handleModeChange = (newMode: "plusminus6" | "suncalc") => {
+    setMode(newMode);
+    saveLastMode(newMode);
   };
 
   const handleDateChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const [year, month, day] = e.target.value.split("-").map(Number);
     const newDate = new Date(year, month - 1, day);
     setDate(newDate);
+    updateUrlParameters(selectedLocation, newDate);
+  };
+
+  // Helper to update both date state and URL
+  const updateDate = (newDate: Date | ((prev: Date) => Date)) => {
+    if (typeof newDate === "function") {
+      setDate((prev) => {
+        const result = newDate(prev);
+        updateUrlParameters(selectedLocation, result);
+        return result;
+      });
+    } else {
+      setDate(newDate);
+      updateUrlParameters(selectedLocation, newDate);
+    }
   };
 
   const formatDateForInput = (d: Date) => {
@@ -539,41 +1139,11 @@ const App: React.FC = () => {
           </p>
         </header>
 
-        <div className="flex justify-center mb-6">
-          <div className="inline-flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-xl px-4 py-2">
-            <span className="text-slate-300 font-medium">
-              Golden Hour Mode:
-            </span>
-            <button
-              className={`px-3 py-1 rounded-lg font-semibold transition-colors ${
-                mode === "plusminus6"
-                  ? "bg-yellow-500 text-slate-900"
-                  : "bg-slate-700 text-slate-300 hover:bg-slate-600"
-              }`}
-              onClick={() => setMode("plusminus6")}
-              aria-pressed={mode === "plusminus6"}
-            >
-              ±6°
-            </button>
-            <button
-              className={`px-3 py-1 rounded-lg font-semibold transition-colors ${
-                mode === "suncalc"
-                  ? "bg-yellow-500 text-slate-900"
-                  : "bg-slate-700 text-slate-300 hover:bg-slate-600"
-              }`}
-              onClick={() => setMode("suncalc")}
-              aria-pressed={mode === "suncalc"}
-            >
-              SunCalc
-            </button>
-          </div>
-        </div>
-
         <main className="max-w-3xl mx-auto">
-          <div className="flex flex-col md:flex-row gap-6 mb-8">
+          <div className="flex flex-col md:flex-row gap-6 mb-8 md:items-end">
             {/* Location Selector (left) */}
-            <div className="flex-1 flex flex-col justify-end">
-              <label className="text-xs font-medium text-slate-400 mb-1 ml-1">
+            <div className="flex-1">
+              <label className="text-xs font-medium text-slate-400 mb-1 ml-1 block">
                 Location
               </label>
               <div className="relative">
@@ -606,6 +1176,8 @@ const App: React.FC = () => {
                           });
                           if (closestCity) {
                             setSelectedLocation(closestCity);
+                            saveLastCity(closestCity);
+                            updateUrlParameters(closestCity, date);
                           } else {
                             alert("No city found near your location.");
                           }
@@ -649,12 +1221,22 @@ const App: React.FC = () => {
                   </div>
                 </div>
               </div>
+              {/* Invisible spacer to match the Today button space */}
+              <div
+                className={`mt-2 ${
+                  selectedLocation && date.toDateString() !== todayDateString
+                    ? "h-8"
+                    : "h-0"
+                }`}
+              >
+                {/* This empty div maintains consistent spacing with Today button */}
+              </div>
             </div>
             {/* Date Selector (right) */}
-            <div className="flex-1 flex flex-col justify-end">
+            <div className="flex-1">
               <label
                 htmlFor="date-picker"
-                className="text-xs font-medium text-slate-400 mb-1 ml-1"
+                className="text-xs font-medium text-slate-400 mb-1 ml-1 block"
               >
                 Date
               </label>
@@ -663,7 +1245,7 @@ const App: React.FC = () => {
                   type="button"
                   className="p-2 rounded-full hover:bg-gray-600 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   onClick={() =>
-                    setDate(
+                    updateDate(
                       (prev) => new Date(prev.getTime() - 24 * 60 * 60 * 1000)
                     )
                   }
@@ -698,7 +1280,7 @@ const App: React.FC = () => {
                   }}
                   disabled={!selectedLocation}
                 >
-                  {date.toDateString() === new Date().toDateString()
+                  {date.toDateString() === todayDateString
                     ? "Today"
                     : date.toLocaleDateString("en-US", {
                         weekday: "short",
@@ -710,7 +1292,7 @@ const App: React.FC = () => {
                   type="button"
                   className="p-2 rounded-full hover:bg-gray-600 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   onClick={() =>
-                    setDate(
+                    updateDate(
                       (prev) => new Date(prev.getTime() + 24 * 60 * 60 * 1000)
                     )
                   }
@@ -741,6 +1323,26 @@ const App: React.FC = () => {
                   disabled={!selectedLocation}
                 />
               </div>
+              {/* Today button container - conditional height */}
+              <div
+                className={`mt-2 flex items-center ${
+                  selectedLocation && date.toDateString() !== todayDateString
+                    ? "h-8"
+                    : "h-0"
+                }`}
+              >
+                {selectedLocation &&
+                  date.toDateString() !== todayDateString && (
+                    <button
+                      type="button"
+                      className="w-full px-3 py-1.5 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      onClick={() => updateDate(new Date())}
+                      title="Go to today"
+                    >
+                      Today
+                    </button>
+                  )}
+              </div>
             </div>
           </div>
 
@@ -751,7 +1353,36 @@ const App: React.FC = () => {
           )}
 
           {sunTimes && selectedLocation && (
-            <div className="card-bg p-6 sm:p-8 rounded-2xl shadow-2xl">
+            <div className="card-bg p-6 sm:p-8 rounded-2xl shadow-2xl relative">
+              {/* Mode toggle in top-right corner */}
+              <div className="absolute top-4 right-4 sm:top-6 sm:right-6">
+                <div className="inline-flex items-center gap-1 bg-slate-700/50 border border-slate-600 rounded-lg px-2 py-1">
+                  <button
+                    className={`px-2 py-1 rounded text-xs font-semibold transition-colors ${
+                      mode === "plusminus6"
+                        ? "bg-yellow-500 text-slate-900"
+                        : "bg-slate-600 text-slate-300 hover:bg-slate-500"
+                    }`}
+                    onClick={() => handleModeChange("plusminus6")}
+                    aria-pressed={mode === "plusminus6"}
+                    title="Sun between -6° and +6° altitude"
+                  >
+                    ±6°
+                  </button>
+                  <button
+                    className={`px-2 py-1 rounded text-xs font-semibold transition-colors ${
+                      mode === "suncalc"
+                        ? "bg-yellow-500 text-slate-900"
+                        : "bg-slate-600 text-slate-300 hover:bg-slate-500"
+                    }`}
+                    onClick={() => handleModeChange("suncalc")}
+                    aria-pressed={mode === "suncalc"}
+                    title="SunCalc.js built-in algorithm"
+                  >
+                    SunCalc
+                  </button>
+                </div>
+              </div>
               <div className="text-center mb-6">
                 <h2 className="text-2xl font-bold text-white">
                   {selectedLocation.city.name}
@@ -764,14 +1395,15 @@ const App: React.FC = () => {
                     day: "numeric",
                   })}
                 </p>
-              </div>
-
+              </div>{" "}
+              <GoldenHourBanner sunTimes={sunTimes} showTest={showTestBanner} />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <ResultCard
                   icon="🌅"
                   title="Sunrise"
                   time={formatTime(sunTimes.sunrise)}
                   period="Beginning of light"
+                  countdown={calculateCountdown(sunTimes.sunrise)}
                   className="highlight-gold"
                   style={{ animationDelay: "0.1s" }}
                 />
@@ -780,6 +1412,7 @@ const App: React.FC = () => {
                   title="Sunset"
                   time={formatTime(sunTimes.sunset)}
                   period="End of light"
+                  countdown={calculateCountdown(sunTimes.sunset)}
                   className="highlight-blue"
                   style={{ animationDelay: "0.2s" }}
                 />
@@ -794,6 +1427,9 @@ const App: React.FC = () => {
                       undefined
                   )}`}
                   period="Warm, soft light (sun -6° to +6°)"
+                  countdown={calculateCountdown(
+                    (sunTimes as ExtendedSunTimes).goldenHourMorningStart
+                  )}
                   className="highlight-gold"
                   style={{ animationDelay: "0.3s" }}
                 />
@@ -808,17 +1444,31 @@ const App: React.FC = () => {
                       undefined
                   )}`}
                   period="Rich, directional light (sun +6° to -6°)"
+                  countdown={calculateCountdown(
+                    (sunTimes as ExtendedSunTimes).goldenHourEveningStart
+                  )}
                   className="highlight-gold"
                   style={{ animationDelay: "0.4s" }}
                 />
               </div>
-
               <DaylightVisual sunTimes={sunTimes} />
             </div>
           )}
         </main>
         <footer className="text-center mt-12 text-slate-500 text-sm">
-          <p>Powered by SunCalc.js</p>
+          <div className="flex items-center justify-center gap-4">
+            <p>Powered by SunCalc.js</p>
+            {/* Dev Mode Button - Dev only (enable by adding ?dev=1 to URL) */}
+            {isDevMode && (
+              <button
+                className="px-2 py-1 text-xs bg-slate-700 hover:bg-slate-600 text-slate-400 rounded transition-colors focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                onClick={() => setShowTestBanner(!showTestBanner)}
+                title="Toggle test banner for development"
+              >
+                Dev Mode
+              </button>
+            )}
+          </div>
         </footer>
       </div>
     </>
